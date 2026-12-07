@@ -19,6 +19,7 @@
     "format": "vp fmt && bun run format:rust",
     "format:rust": "cargo fmt",
     "test": "bun run test:js && bun run test:rust",
+    "test:e2e": "ardia repl -f e2e/ardia/dashboard-smoke.js --close",
     "test:js": "vp test run",
     "test:rust": "cargo nextest run --locked",
     "bench": "cargo bench --bench optimizer",
