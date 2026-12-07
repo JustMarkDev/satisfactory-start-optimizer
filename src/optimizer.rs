@@ -1,4 +1,5 @@
 use crate::models::{DEFAULT_SPAWNS, OptimizerConfig, ResourceNode, SpawnLocation};
+use crate::pareto;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -25,6 +26,38 @@ pub struct OptimizationResult {
     pub terrain_ruggedness: f64,
     /// Shannon entropy diversity of resource yields (higher = more balanced)
     pub diversity_score: f64,
+}
+
+impl OptimizationResult {
+    /// Objective vector for Pareto analysis. Every component is maximized:
+    /// utility and diversity stay positive, while spawn distance and terrain
+    /// ruggedness are negated because lower is better.
+    pub fn pareto_objectives(&self) -> [f64; 4] {
+        [
+            self.score,
+            self.diversity_score,
+            -self.spawn_distance,
+            -self.terrain_ruggedness,
+        ]
+    }
+}
+
+/// Returns the non-dominated subset of `results` under
+/// [`OptimizationResult::pareto_objectives`], ordered by score descending and
+/// then by input order.
+///
+/// This is an analysis helper; [`optimize`] keeps returning the top distinct
+/// sites by score and does not use the front to rank its output.
+pub fn pareto_front(results: &[OptimizationResult]) -> Vec<OptimizationResult> {
+    let objectives: Vec<Vec<f64>> = results
+        .iter()
+        .map(|result| result.pareto_objectives().to_vec())
+        .collect();
+
+    pareto::pareto_front_indices(&objectives)
+        .into_iter()
+        .map(|index| results[index].clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1404,5 +1437,272 @@ mod tests {
         let penalty = land_border_penalty(x, y, &ctx.land_mask, &ctx.land_accel, EvalQuality::Fine)
             .expect("inland");
         assert!((penalty - 1.0).abs() < f64::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use crate::models::{DistanceDecay, GamePhase, Purity, SearchStrategy, UtilityFunction};
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    fn finite() -> impl Strategy<Value = f64> {
+        -1_000_000.0..1_000_000.0f64
+    }
+
+    fn result_strategy() -> impl Strategy<Value = OptimizationResult> {
+        (
+            finite(),
+            finite(),
+            -100.0..1_000_000.0f64,
+            -100.0..100.0f64,
+            0.0..10.0f64,
+            0.0..10_000.0f64,
+        )
+            .prop_map(
+                |(x, y, score, terrain_ruggedness, diversity_score, spawn_distance)| {
+                    OptimizationResult {
+                        x,
+                        y,
+                        z: 0.0,
+                        score,
+                        closest_spawn: DEFAULT_SPAWNS[0].clone(),
+                        spawn_distance,
+                        local_nodes: HashMap::new(),
+                        obstructed_nodes: HashMap::new(),
+                        resource_yields: HashMap::new(),
+                        terrain_ruggedness,
+                        diversity_score,
+                    }
+                },
+            )
+    }
+
+    fn maxima_strategy() -> impl Strategy<Value = Vec<(f64, f64, f64)>> {
+        prop::collection::vec((finite(), finite(), finite()), 0..=12)
+    }
+
+    fn synthetic_nodes() -> impl Strategy<Value = Vec<ResourceNode>> {
+        (1usize..=6)
+            .prop_flat_map(|count| {
+                prop::collection::vec(
+                    (
+                        prop::sample::select(vec!["iron", "copper", "limestone", "coal"]),
+                        -80_000.0..-20_000.0f64,
+                        -80_000.0..-20_000.0f64,
+                    ),
+                    count,
+                )
+            })
+            .prop_map(|rows| {
+                rows.into_iter()
+                    .map(|(resource_type, x, y)| ResourceNode {
+                        resource_type: resource_type.to_string(),
+                        purity: Purity::Normal,
+                        x,
+                        y,
+                        z: 0.0,
+                        obstructed: false,
+                    })
+                    .collect()
+            })
+    }
+
+    fn fast_config() -> OptimizerConfig {
+        OptimizerConfig {
+            sigma: 300.0,
+            weights: HashMap::from([
+                ("iron".to_string(), 1.0),
+                ("copper".to_string(), 0.8),
+                ("limestone".to_string(), 0.7),
+                ("coal".to_string(), 0.6),
+            ]),
+            strategy: SearchStrategy::Fast,
+            utility_func: UtilityFunction::CobbDouglas,
+            decay_func: DistanceDecay::Gaussian,
+            game_phase: GamePhase::Phase3,
+            ignore_spawns: true,
+            ..OptimizerConfig::default()
+        }
+    }
+
+    fn same_candidate(a: &OptimizationResult, b: &OptimizationResult) -> bool {
+        a.x.to_bits() == b.x.to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.score.to_bits() == b.score.to_bits()
+    }
+
+    fn distance_m(a: &OptimizationResult, b: &OptimizationResult) -> f64 {
+        let dx = (a.x - b.x) / 100.0;
+        let dy = (a.y - b.y) / 100.0;
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn top_n_conserves_sorted_and_separated_candidates(
+            results in prop::collection::vec(result_strategy(), 0..=12),
+            n in 1usize..=5,
+            min_separation_m in 0.0..500.0f64,
+        ) {
+            let kept = top_n_results(results.clone(), n, min_separation_m);
+
+            prop_assert!(kept.len() <= n);
+            let all_candidates_conserved = kept.iter().all(|kept| {
+                results.iter().any(|candidate| same_candidate(kept, candidate))
+            });
+            prop_assert!(all_candidates_conserved);
+
+            for pair in kept.windows(2) {
+                prop_assert!(pair[0].score >= pair[1].score);
+            }
+
+            for (index, a) in kept.iter().enumerate() {
+                for b in kept.iter().skip(index + 1) {
+                    prop_assert!(distance_m(a, b) >= min_separation_m - 1e-9);
+                }
+            }
+
+            if !results.is_empty() {
+                let best_input = results
+                    .iter()
+                    .map(|result| result.score)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let best_kept = kept
+                    .iter()
+                    .map(|result| result.score)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                prop_assert_eq!(best_kept.to_bits(), best_input.to_bits());
+            }
+        }
+
+        #[test]
+        fn pick_diverse_maxima_conserves_and_separates(
+            maxima in maxima_strategy(),
+            max_candidates in 1usize..=6,
+            min_distance_m in 0.0..1_000.0f64,
+        ) {
+            let picked = pick_diverse_maxima(maxima.clone(), min_distance_m, max_candidates);
+
+            if maxima.is_empty() {
+                prop_assert_eq!(picked.len(), DEFAULT_SPAWNS.len());
+            } else {
+                prop_assert!(!picked.is_empty());
+                prop_assert!(picked.len() <= max_candidates);
+                let all_maxima_conserved = picked.iter().all(|picked| {
+                    maxima.iter().any(|candidate| {
+                        picked.0.to_bits() == candidate.0.to_bits()
+                            && picked.1.to_bits() == candidate.1.to_bits()
+                            && picked.2.to_bits() == candidate.2.to_bits()
+                    })
+                });
+                prop_assert!(all_maxima_conserved);
+
+                for pair in picked.windows(2) {
+                    prop_assert!(pair[0].2 >= pair[1].2);
+                }
+
+                for (index, a) in picked.iter().enumerate() {
+                    for b in picked.iter().skip(index + 1) {
+                        let dx = a.0 - b.0;
+                        let dy = a.1 - b.1;
+                        prop_assert!((dx * dx + dy * dy).sqrt() >= min_distance_m);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn pareto_front_conserves_and_is_an_antichain(
+            results in prop::collection::vec(result_strategy(), 0..=12),
+        ) {
+            let front = pareto_front(&results);
+
+            prop_assert!(front.len() <= results.len());
+            let all_candidates_conserved = front.iter().all(|candidate| {
+                results.iter().any(|original| same_candidate(candidate, original))
+            });
+            prop_assert!(all_candidates_conserved);
+
+            for (index, a) in front.iter().enumerate() {
+                for b in front.iter().skip(index + 1) {
+                    prop_assert!(!pareto::dominates(
+                        &a.pareto_objectives(),
+                        &b.pareto_objectives()
+                    ));
+                    prop_assert!(!pareto::dominates(
+                        &b.pareto_objectives(),
+                        &a.pareto_objectives()
+                    ));
+                }
+            }
+
+            for candidate in &results {
+                if !front
+                    .iter()
+                    .any(|kept| same_candidate(kept, candidate))
+                {
+                    let covered = front.iter().any(|kept| {
+                        pareto::dominates(&kept.pareto_objectives(), &candidate.pareto_objectives())
+                    });
+                    prop_assert!(covered);
+                }
+            }
+
+            for pair in front.windows(2) {
+                prop_assert!(pair[0].score >= pair[1].score);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn optimize_is_deterministic(nodes in synthetic_nodes()) {
+            let config = fast_config();
+            let first = optimize(&nodes, &config);
+            let second = optimize(&nodes, &config);
+
+            prop_assert_eq!(first.len(), second.len());
+            for (a, b) in first.iter().zip(&second) {
+                prop_assert_eq!(a.x.to_bits(), b.x.to_bits());
+                prop_assert_eq!(a.y.to_bits(), b.y.to_bits());
+                prop_assert_eq!(a.z.to_bits(), b.z.to_bits());
+                prop_assert_eq!(a.score.to_bits(), b.score.to_bits());
+                prop_assert_eq!(a.closest_spawn.name, b.closest_spawn.name);
+                prop_assert_eq!(&a.local_nodes, &b.local_nodes);
+                prop_assert_eq!(&a.obstructed_nodes, &b.obstructed_nodes);
+                prop_assert_eq!(&a.resource_yields, &b.resource_yields);
+            }
+        }
+
+        #[test]
+        fn optimize_results_are_sorted_and_bounded(nodes in synthetic_nodes()) {
+            let results = optimize(&nodes, &fast_config());
+
+            prop_assert!(!results.is_empty());
+            prop_assert!(results.len() <= 3);
+
+            for pair in results.windows(2) {
+                prop_assert!(pair[0].score >= pair[1].score);
+            }
+
+            for result in &results {
+                prop_assert!(result.x >= MIN_X && result.x <= MAX_X);
+                prop_assert!(result.y >= MIN_Y && result.y <= MAX_Y);
+            }
+
+            for (index, a) in results.iter().enumerate() {
+                for b in results.iter().skip(index + 1) {
+                    let dx = (a.x - b.x) / 100.0;
+                    let dy = (a.y - b.y) / 100.0;
+                    prop_assert!((dx * dx + dy * dy).sqrt() >= 1_500.0 - 1e-9);
+                }
+            }
+        }
     }
 }
