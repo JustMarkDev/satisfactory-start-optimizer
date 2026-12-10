@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
-    "vite-plus": "1.5.1"
+    "vite-plus": "1.8.0"
   },
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1"
