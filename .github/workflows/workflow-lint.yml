@@ -43,7 +43,7 @@ jobs:
           -color -ignore SC2016
 
       - name: Install zizmor
-        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: zizmor
 
