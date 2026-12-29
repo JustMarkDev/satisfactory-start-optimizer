@@ -30,12 +30,12 @@
     "prepare": "vp config"
   },
   "devDependencies": {
-    "tla": "3.0.0",
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
+    "tla": "0.0.22",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
     "vite-plus": "1.10.0"
   },
   "overrides": {
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1"
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000"
   },
   "devEngines": {
     "packageManager": {
